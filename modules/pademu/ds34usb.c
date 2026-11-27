@@ -72,6 +72,27 @@ static int LEDRumble(u8 *led, u8 lrum, u8 rrum, int pad);
 
 ds34usb_device ds34pad[MAX_PADS];
 
+// XINPUT (ds34common.h): each its own buffer, as nothing else may write them while a transfer is queued
+static u8 xinput_str_buf[MAX_PADS][64] __attribute((aligned(4)));
+static u8 xinput_led[] __attribute((aligned(4))) = XINPUT_LED_PLAYER1;
+static u8 xinput_vendor_buf[MAX_PADS][20] __attribute((aligned(4)));
+static u8 xinput_rumble_buf[MAX_PADS][XINPUT_RUMBLE_LEN] __attribute((aligned(4)));
+static const u16 xinput_str_req[4] = {0x0300, 0x0302, 0x0301, 0x0303}; // language, product, manufacturer, serial
+
+// Its first interface says whether a device is an Xbox 360 style pad.
+static int usb_is_xinput(int devId, UsbDeviceDescriptor *device)
+{
+    UsbConfigDescriptor *config;
+    UsbInterfaceDescriptor *interface;
+
+    config = (UsbConfigDescriptor *)UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
+    if (config == NULL)
+        return 0;
+    interface = (UsbInterfaceDescriptor *)((char *)config + config->bLength);
+    return interface->bDescriptorType == USB_DT_INTERFACE && interface->bNumEndpoints > 0 &&
+           XINPUT_IS_INTERFACE(interface->bInterfaceClass, interface->bInterfaceSubClass, interface->bInterfaceProtocol);
+}
+
 int usb_probe(int devId)
 {
     UsbDeviceDescriptor *device = NULL;
@@ -94,7 +115,45 @@ int usb_probe(int devId)
     if (device->idVendor == SHANWAN_VID && device->idProduct == SHANWAN_PS3_PID)
         return 1;
 
+    if (usb_is_xinput(devId, device))
+        return 1;
+
     return 0;
+}
+
+// XINPUT: the string descriptors one at a time (a refused request is skipped), then SET_CONFIGURATION.
+static void xinput_str_next(int pad);
+
+static void xinput_str_cb(int result, int count, void *arg)
+{
+    int pad = (int)arg;
+
+    if (ds34pad[pad].devId == -1) // disconnected meanwhile
+        return;
+    ds34pad[pad].str_step++;
+    xinput_str_next(pad);
+}
+
+static void xinput_str_next(int pad)
+{
+    while (ds34pad[pad].str_step < 4) {
+        int i = ds34pad[pad].str_step;
+        if (UsbControlTransfer(ds34pad[pad].controlEndp, USB_DIR_IN, USB_REQ_GET_DESCRIPTOR, xinput_str_req[i], i ? 0x0409 : 0,
+                               sizeof(xinput_str_buf[pad]), xinput_str_buf[pad], xinput_str_cb, (void *)pad) == USB_RC_OK)
+            return; // xinput_str_cb goes on
+        ds34pad[pad].str_step++;
+    }
+    UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, ds34pad[pad].cfg_value, usb_config_set, (void *)pad);
+}
+
+// XINPUT, once configured: the player LED and xpad's vendor request, after which it reports.
+static void xinput_start(int pad)
+{
+    ds34pad[pad].xrum_big = 0; // the motors start still
+    ds34pad[pad].xrum_small = 0;
+    UsbInterruptTransfer(ds34pad[pad].outEndp, xinput_led, sizeof(xinput_led), NULL, NULL);
+    UsbControlTransfer(ds34pad[pad].controlEndp, USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_INTERFACE, 0x01, 0x0100, 0,
+                       sizeof(xinput_vendor_buf[pad]), xinput_vendor_buf[pad], NULL, NULL);
 }
 
 int usb_connect(int devId)
@@ -131,6 +190,9 @@ int usb_connect(int devId)
 
     if (device->idVendor == SHANWAN_VID && device->idProduct == SHANWAN_PS3_PID) {
         ds34pad[pad].type = SHANWAN; // checked first: its PID would otherwise fall through to DS4
+        epCount = interface->bNumEndpoints - 1;
+    } else if (usb_is_xinput(devId, device)) {
+        ds34pad[pad].type = XINPUT; // before the PID checks, which do not look at the vendor
         epCount = interface->bNumEndpoints - 1;
     } else if (device->idProduct == DS3_PID) {
         ds34pad[pad].type = DS3;
@@ -178,6 +240,14 @@ int usb_connect(int devId)
     }
 
     ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
+
+    if (ds34pad[pad].type == XINPUT) { // the strings first, then SET_CONFIGURATION (xinput_str_next)
+        ds34pad[pad].cfg_value = config->bConfigurationValue;
+        ds34pad[pad].str_step = 0;
+        SignalSema(ds34pad[pad].sema);
+        xinput_str_next(pad);
+        return 0;
+    }
 
     UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set, (void *)pad);
     SignalSema(ds34pad[pad].sema);
@@ -261,6 +331,13 @@ static void usb_config_set(int result, int count, void *arg)
         return;
     }
 
+    if (ds34pad[pad].type == XINPUT) { // its own start, not the DS3/DS4 LED/rumble report
+        xinput_start(pad);
+        ds34pad[pad].status |= DS34USB_STATE_RUNNING;
+        SignalSema(ds34pad[pad].sema);
+        return;
+    }
+
     if (ds34pad[pad].type == DS3) {
         DS3USB_init(pad);
         DelayThread(10000);
@@ -300,6 +377,12 @@ static void readReport(u8 *data, int pad_idx)
 
         translate_pad_guitar(report, &pad->ds2, pad->type == GUITAR_GH);
         padMacroPerform(&pad->ds2, report->PSButton);
+    }
+    if (pad->type == XINPUT) {
+        int guide = translate_pad_xinput(data, &pad->ds2);
+        if (guide >= 0) // the LED's echo and other status packets are not input
+            padMacroPerform(&pad->ds2, guide);
+        return;
     }
     if (pad->type == SHANWAN) { // no report ID: data[0] is a button byte and can be 0
         translate_pad_shanwan(data, &pad->ds2);
@@ -445,6 +528,27 @@ static int LEDRumble(u8 *led, u8 lrum, u8 rrum, int pad)
     return ret;
 }
 
+// XINPUT: its own rumble packet, sent only when a motor changes. lrum is the big motor (0-255), rrum the small one (on/off).
+static int xinput_rumble(int pad)
+{
+    u8 big = ds34pad[pad].lrum, small = ds34pad[pad].rrum ? 0xFF : 0x00;
+    int ret;
+
+    if (big == ds34pad[pad].xrum_big && small == ds34pad[pad].xrum_small)
+        return -1; // nothing to send
+    PollSema(ds34pad[pad].cmd_sema);
+    mips_memset(xinput_rumble_buf[pad], 0, sizeof(xinput_rumble_buf[pad]));
+    xinput_rumble_buf[pad][1] = 0x08;
+    xinput_rumble_buf[pad][3] = big;
+    xinput_rumble_buf[pad][4] = small;
+    ret = UsbInterruptTransfer(ds34pad[pad].outEndp, xinput_rumble_buf[pad], sizeof(xinput_rumble_buf[pad]), usb_cmd_cb, (void *)pad);
+    if (ret == USB_RC_OK) {
+        ds34pad[pad].xrum_big = big;
+        ds34pad[pad].xrum_small = small;
+    }
+    return ret;
+}
+
 static unsigned int timeout(void *arg)
 {
     int sema = (int)arg;
@@ -509,6 +613,10 @@ int ds34usb_get_data(u8 *dst, int size, int port)
     ret = ds34pad[port].analog_btn & 1;
 
     if (ds34pad[port].type == SHANWAN) { // no LED, no motors: nothing to send
+        ds34pad[port].update_rum = 0;
+    } else if (ds34pad[port].type == XINPUT) { // its own rumble packet, no LED
+        if (ds34pad[port].update_rum && xinput_rumble(port) == USB_RC_OK)
+            TransferWait(ds34pad[port].cmd_sema);
         ds34pad[port].update_rum = 0;
     } else if (ds34pad[port].update_rum) {
         ret = LEDRumble(ds34pad[port].oldled, ds34pad[port].lrum, ds34pad[port].rrum, port);
@@ -587,6 +695,7 @@ int ds34usb_init(u8 pads, u8 options)
         ds34pad[pad].data_pending = 0;
         ds34pad[pad].controlEndp = -1;
         ds34pad[pad].interruptEndp = -1;
+        ds34pad[pad].outEndp = -1; // as usb_release leaves it: connect opens the OUT endpoint only while this is < 0
         ds34pad[pad].enabled = (pads >> pad) & 1;
         ds34pad[pad].type = 0;
 

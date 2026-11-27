@@ -10,6 +10,7 @@
 #define GUITAR_GH 2
 #define GUITAR_RB 3
 #define SHANWAN   4 // ShanWan generic HID pad (SHANWAN_VID/SHANWAN_PS3_PID): input only
+#define XINPUT    5 // Xbox 360 style pad, matched by its interface (XINPUT_IS_INTERFACE, ds34common.h)
 
 #define MODEL_GUITAR 1
 #define MODEL_PS2    3
@@ -28,12 +29,16 @@ typedef struct _usb_ds34
     int outEndp;
     u8 enabled;
     u8 status;
-    u8 type;      // 0 - ds3, 1 - ds4, 2 - guitar hero guitar, 3 - rock band guitar, 4 - ShanWan generic HID pad
+    u8 type;      // 0 - ds3, 1 - ds4, 2 - guitar hero guitar, 3 - rock band guitar, 4 - ShanWan generic HID pad, 5 - XInput
     u8 oldled[4]; // rgb for ds4 and blink
     u8 lrum;
     u8 rrum;
     u8 update_rum;
     u8 data_pending; // a report transfer is queued
+    u8 str_step;     // XINPUT: the string descriptor read before SET_CONFIGURATION
+    u8 cfg_value;    // XINPUT: the configuration it is set to after the strings
+    u8 xrum_big;     // XINPUT: the motors as last sent
+    u8 xrum_small;
     union
     {
         struct ds2report ds2;

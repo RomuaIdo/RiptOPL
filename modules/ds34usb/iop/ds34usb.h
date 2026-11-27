@@ -9,6 +9,7 @@
 #define DS4     1
 #define DS5     2 // PS5 DualSense; only reachable when built with DUALSENSE=1 (-DDS5_ENABLE)
 #define SHANWAN 3 // ShanWan generic HID pad (SHANWAN_VID/SHANWAN_PS3_PID): input only
+#define XINPUT  4 // Xbox 360 style pad, matched by its interface (XINPUT_IS_INTERFACE, ds34common.h)
 
 #define MAX_BUFFER_SIZE 64 // Size of general purpose data buffer
 
@@ -32,6 +33,15 @@ typedef struct _usb_ds34
         u8 data[18];
     };
     u8 type;
+    // XINPUT: it reports only when something changes, so its report transfer stays queued and the menu,
+    // which polls from its GUI thread, takes the state of the last one that completed instead of waiting
+    volatile u8 xin_pending; // a report transfer is queued
+    volatile u8 xin_done;    // one completed and is not read yet
+    volatile int xin_result;
+    u8 str_step;  // the string descriptor read before SET_CONFIGURATION
+    u8 cfg_value; // the configuration it is set to after the strings
+    u8 xrum_big;  // the motors as last sent
+    u8 xrum_small;
 } ds34usb_device;
 
 enum eDS34USBStatus {

@@ -162,6 +162,83 @@ static inline void translate_pad_shanwan(const uint8_t *in, struct ds2report *ou
     out->PressureR2 = (b1 & 0x80) ? 255 : 0;
 }
 
+/*
+ * Xbox 360 style (XInput) USB pads, matched by their first interface rather than by VID/PID.
+ * Hardware-tested with the 8BitDo Ultimate C 2.4G receiver (2DC8:3106) through RIPPS2 (builds 173-176).
+ *
+ * Bring-up, as Linux's xpad and Windows do it, and the PS2's usbd does not on its own:
+ *   - the four string descriptors are read before SET_CONFIGURATION: the 8BitDo receiver answers no
+ *     SET_CONFIGURATION on the PS2 until they are;
+ *   - after it, the player LED (01 03 02, "player 1") and xpad's vendor request (IN | vendor | interface,
+ *     request 01, value 0100, 20 bytes: "some third-party controllers require this message to finish
+ *     initialization"). Without them the receiver sends one report and then nothing.
+ * Input report (20 bytes, begins 00 14): the LED's echo (01 03 xx) and other status packets are not input.
+ *   in[2]: bit0 up, bit1 down, bit2 left, bit3 right, bit4 START, bit5 BACK, bit6 L3, bit7 R3
+ *   in[3]: bit0 LB, bit1 RB, bit2 guide, bit4 A, bit5 B, bit6 X, bit7 Y
+ *   in[4], in[5]: LT, RT (0-255)
+ *   in[6..13]: LX, LY, RX, RY, int16 little-endian, Y positive = up
+ * Rumble (OUT endpoint): 00 08 00 <big motor> <small motor> 00 00 00.
+ */
+#define XINPUT_IS_INTERFACE(cls, sub, proto) ((cls) == 0xFF && (sub) == 0x5D && (proto) == 0x01)
+#define XINPUT_INPUT_TYPE                    0x00
+#define XINPUT_INPUT_LEN                     0x14
+#define XINPUT_TRIGGER_PRESSED               0x20 // LT/RT above this read as L2/R2 held
+#define XINPUT_LED_PLAYER1                   {0x01, 0x03, 0x02}
+#define XINPUT_RUMBLE_LEN                    8
+
+static inline uint8_t xinput_axis(const uint8_t *lo_hi, int invert)
+{
+    int v = (int8_t)lo_hi[1]; // the high byte, -128..127
+    return (uint8_t)(invert ? 127 - v : v + 128);
+}
+
+/**
+ * Translate an XInput input report into DS2 pad data.
+ * Returns -1 (out untouched) when the packet is not an input report, else 1 while the guide button
+ * is held and 0 otherwise (the PS button for padMacroPerform).
+ * Layout as RIPPS2's XInput profile: A Cross, B Circle, X Square, Y Triangle, LB L1, RB R1, LT L2, RT R2,
+ * BACK Select. The pad has no pressure sensors: pressure is 255 while a button is held, LT/RT their own value.
+ */
+static inline int translate_pad_xinput(const uint8_t *in, struct ds2report *out)
+{
+    uint8_t b2 = in[2], b3 = in[3], lt = in[4], rt = in[5];
+    uint8_t low, high;
+
+    if (in[0] != XINPUT_INPUT_TYPE || in[1] != XINPUT_INPUT_LEN)
+        return -1;
+
+    low = ((b2 & 0x20) >> 5) | ((b2 & 0x40) >> 5) | ((b2 & 0x80) >> 5) | ((b2 & 0x10) >> 1) |    // Select, L3, R3, Start
+          ((b2 & 0x01) << 4) | ((b2 & 0x08) << 2) | ((b2 & 0x02) << 5) | ((b2 & 0x04) << 5);     // Up, Right, Down, Left
+    high = (lt > XINPUT_TRIGGER_PRESSED ? 0x01 : 0) | (rt > XINPUT_TRIGGER_PRESSED ? 0x02 : 0) | // L2, R2
+           ((b3 & 0x01) << 2) | ((b3 & 0x02) << 2) |                                             // L1, R1
+           ((b3 & 0x80) >> 3) | (b3 & 0x20) | ((b3 & 0x10) << 2) | ((b3 & 0x40) << 1);           // Triangle, Circle, Cross, Square
+
+    out->nButtonStateL = ~low;
+    out->nButtonStateH = ~high;
+
+    out->LeftStickX = xinput_axis(&in[6], 0);
+    out->LeftStickY = xinput_axis(&in[8], 1);
+    out->RightStickX = xinput_axis(&in[10], 0);
+    out->RightStickY = xinput_axis(&in[12], 1);
+
+    out->PressureRight = (low & 0x20) ? 255 : 0;
+    out->PressureLeft = (low & 0x80) ? 255 : 0;
+    out->PressureUp = (low & 0x10) ? 255 : 0;
+    out->PressureDown = (low & 0x40) ? 255 : 0;
+
+    out->PressureTriangle = (high & 0x10) ? 255 : 0;
+    out->PressureCircle = (high & 0x20) ? 255 : 0;
+    out->PressureCross = (high & 0x40) ? 255 : 0;
+    out->PressureSquare = (high & 0x80) ? 255 : 0;
+
+    out->PressureL1 = (high & 0x04) ? 255 : 0;
+    out->PressureR1 = (high & 0x08) ? 255 : 0;
+    out->PressureL2 = (high & 0x01) ? lt : 0;
+    out->PressureR2 = (high & 0x02) ? rt : 0;
+
+    return (b3 & 0x04) ? 1 : 0;
+}
+
 struct ds3report
 {
     union
