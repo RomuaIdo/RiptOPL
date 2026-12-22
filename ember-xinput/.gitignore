@@ -1,0 +1,7 @@
+*.o
+*.irx
+*.elf
+obj/
+linkfile.high
+tests/out/
+iop/build-*
