@@ -130,9 +130,10 @@ class GipTransferTests(unittest.TestCase):
             with self.subTest(path=path):
                 text = strip_comments(path.read_text())
                 state = re.findall(r"^static (?:const |volatile )?(?:u8|unsigned int|struct ds2report) gip_[^\n]+;$", text, re.M)
+                state += re.findall(r"^static (?:const )?(?:u8|u16) xinput_(?:str|cfg)_[^\n]+;[^\n]*$", text, re.M)
                 logic = "".join(function(text, name) for name in (
                     "usb_is_event_pad", "gip_callback_arg", "gip_callback_pad", "gip_out_cb", "gip_in_cb",
-                    "gip_send_rumble", "gip_submit_init", "gip_init_cb", "xinput_led_cb", "xinput_magic_cb", "xinput_start"))
+                    "gip_send_rumble", "gip_submit_init", "gip_init_cb", "xinput_led_cb", "xinput_start", "xinput_str_cb", "xinput_configure"))
                 self.run_transfer_harness(path == MENU, "\n".join(state) + logic, text)
 
     def run_transfer_harness(self, menu, source, source_path_text):
@@ -143,6 +144,7 @@ class GipTransferTests(unittest.TestCase):
 #include "include/ds34common.h"
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 enum { MAX_BUFFER_SIZE = 64, MAX_PADS = PAD_COUNT, GIP = 5, XINPUT = 6, USB_RC_OK = 0, DS34USB_STATE_RUNNING = 8 };
 static struct {
     int type, status, outEndp, controlEndp, vid, pid, analog_btn;
@@ -154,6 +156,8 @@ static void CpuSuspendIntr(int *state) { *state = 0; }
 static void CpuResumeIntr(int state) { assert(state == 0); }
 static void gip_init_cb(int, int, void *);
 static void gip_send_rumble(int, u8, u8);
+static int xinput_configure(int);
+static void gip_config_set(int result, int count, void *arg) { (void)result; (void)count; (void)arg; }
 
 static int attempts, release_count, refuse;
 static u8 *wire;
@@ -161,17 +165,33 @@ static unsigned wire_size;
 static void *argument;
 static void (*complete)(int, int, void *);
 static void usb_release(int pad) { ds34pad[pad].status = 0; release_count++; }
-enum { USB_DIR_IN = 128, USB_TYPE_VENDOR = 64, USB_RECIP_INTERFACE = 1 };
+enum { USB_DIR_IN = 128, USB_TYPE_VENDOR = 64, USB_RECIP_INTERFACE = 1, USB_REQ_GET_DESCRIPTOR = 6 };
+static int vendor_reads, strings, last_string, configs, skip_string;
 static u8 xinput_magic_buf[MAX_PADS][20];
 static int UsbControlTransfer(int endpoint, int type, int req, int value, int index, unsigned size, void *data,
                               void (*callback)(int, int, void *), void *arg)
 {
-    assert(endpoint == 23 && type == 0xc1 && req == 1 && value == 0x100 && !index);
-    assert(size == 20 && data == xinput_magic_buf[MAX_PADS - 1]);
-    if (refuse) return 1;
-    complete = callback;
-    argument = arg;
-    return USB_RC_OK;
+    assert(endpoint == 23);
+    if (type == USB_DIR_IN) { // a string descriptor
+        assert(req == USB_REQ_GET_DESCRIPTOR && size == 64 && data && index == (value == 0x300 ? 0 : 0x409));
+        if (refuse || value == skip_string)
+            return 1;
+        strings++;
+        last_string = value;
+        complete = callback;
+        argument = arg;
+        return USB_RC_OK;
+    }
+    assert(type == 0xc1 && req == 1 && value == 0x100 && !index);
+    assert(size == 20 && data == xinput_magic_buf[MAX_PADS - 1] && !callback && !arg);
+    vendor_reads++;
+    return refuse;
+}
+static int UsbSetDeviceConfiguration(int endpoint, int value, void (*callback)(int, int, void *), void *arg)
+{
+    assert(endpoint == 23 && value == 7 && callback == gip_config_set && arg);
+    configs++;
+    return refuse;
 }
 static int UsbInterruptTransfer(int endpoint, void *data, unsigned size, void (*callback)(int, int, void *), void *arg)
 {
@@ -294,27 +314,50 @@ int main(void)
     ds34pad[P].type = XINPUT;
     ds34pad[P].controlEndp = 23;
     refuse = 0;
+
+    // The strings one at a time, and SET_CONFIGURATION only after the last (8BitDo 2dc8:3106).
+    static const int order[] = {0x300, 0x302, 0x301, 0x303};
+    xinput_cfg_value[P] = 7;
+    xinput_str_step[P] = 0;
+    assert(xinput_configure(P));
+    for (int i = 0; i < 4; i++) {
+        assert(strings == i + 1 && last_string == order[i] && !configs);
+        complete(i == 1, 0, argument); // a failed one is skipped
+    }
+    assert(strings == 4 && configs == 1);
+    skip_string = 0x302; // one that cannot be queued is skipped too
+    xinput_str_step[P] = 0;
+    assert(xinput_configure(P) && last_string == 0x300);
+    complete(USB_RC_OK, 4, argument);
+    assert(last_string == 0x301 && configs == 1);
+    void *stale = argument; // unplugged while a string is queued (the receiver's idle mode does that)
+    gip_generation[P] += MAX_PADS;
+    sent = strings;
+    xinput_str_cb(1, 0, stale);
+    assert(strings == sent && configs == 1);
+    refuse = 1; // nothing can be queued: the slot is released
+    int released = release_count;
+    xinput_str_step[P] = 0;
+    assert(!xinput_configure(P));
+    xinput_str_cb(1, 0, gip_callback_arg(P));
+    assert(release_count == released + 1);
+    refuse = 0;
+
     sent = attempts;
+    ds34pad[P].status = 0;
     xinput_start(P);
-    assert(attempts == sent && !ds34pad[P].status);
-    gip_generation[P] += MAX_PADS;
-    complete(USB_RC_OK, 20, argument);
-    assert(attempts == sent && !ds34pad[P].status);
-    xinput_start(P);
-    complete(1, 0, argument); // optional vendor read stalled
-    assert(attempts == sent + 1 && wire_size == 3 && wire[2] == 6 + P && !ds34pad[P].status);
+    assert(attempts == sent + 1 && wire_size == 3 && wire[0] == 1 && wire[1] == 3 && wire[2] == 2 + P);
+    assert(vendor_reads == 1 && !ds34pad[P].status);
     gip_generation[P] += MAX_PADS;
     complete(USB_RC_OK, 3, argument);
-    assert(!ds34pad[P].status);
+    assert(!ds34pad[P].status); // stale
     xinput_start(P);
-    complete(USB_RC_OK, 20, argument);
-    assert(attempts == sent + 2 && !ds34pad[P].status);
     complete(USB_RC_OK, 3, argument);
-    assert(ds34pad[P].status & DS34USB_STATE_RUNNING);
+    assert(vendor_reads == 2 && (ds34pad[P].status & DS34USB_STATE_RUNNING));
     ds34pad[P].status = 0;
     refuse = 1;
     xinput_start(P);
-    assert(attempts == sent + 3 && (ds34pad[P].status & DS34USB_STATE_RUNNING));
+    assert(ds34pad[P].status & DS34USB_STATE_RUNNING);
 }
 '''
         pads = int(re.search(r"^#define MAX_PADS\s+(\d+)", source_path_text, re.M).group(1))

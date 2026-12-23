@@ -76,6 +76,10 @@ static u8 gip_init_stage[MAX_PADS];
 static u8 gip_init_attempts[MAX_PADS];
 static volatile u8 gip_rumble_inflight[MAX_PADS];
 static u8 gip_rumble_seq[MAX_PADS];
+// XInput bring-up (see xinput_configure).
+static u8 xinput_str_buf[MAX_PADS][64] __attribute__((aligned(64)));
+static u8 xinput_str_step[MAX_PADS];
+static u8 xinput_cfg_value[MAX_PADS];
 
 int usb_probe(int devId);
 int usb_connect(int devId);
@@ -86,6 +90,7 @@ static void usb_config_set(int result, int count, void *arg);
 static void gip_config_set(int result, int count, void *arg);
 static void *gip_callback_arg(int pad);
 static void gip_arm(int pad);
+static int xinput_configure(int pad);
 
 UsbDriver usb_driver = {NULL, NULL, "ds34usb", usb_probe, usb_connect, usb_disconnect};
 
@@ -283,9 +288,17 @@ int usb_connect(int devId)
 
     ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
 
-    if (UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue,
-                                  usb_is_event_pad(pad) ? gip_config_set : usb_config_set,
-                                  usb_is_event_pad(pad) ? gip_callback_arg(pad) : (void *)pad) != USB_RC_OK) {
+    int queued;
+    if (ds34pad[pad].type == XINPUT) { // the string descriptors first (see xinput_configure)
+        xinput_cfg_value[pad] = config->bConfigurationValue;
+        xinput_str_step[pad] = 0;
+        queued = xinput_configure(pad);
+    } else {
+        queued = UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue,
+                                           ds34pad[pad].type == GIP ? gip_config_set : usb_config_set,
+                                           ds34pad[pad].type == GIP ? gip_callback_arg(pad) : (void *)pad) == USB_RC_OK;
+    }
+    if (!queued) {
         // Nothing will call usb_config_set, so the slot would stay occupied forever.
         SignalSema(ds34pad[pad].sema);
         usb_release(pad);
@@ -548,9 +561,43 @@ static void gip_init_cb(int resultCode, int bytes, void *arg)
         usb_release(pad);
 }
 
-// XInput pads. XInput clones want a vendor control read before they report (xpad.c's "magic message");
-// the LED packet then lights the player number. A Microsoft pad needs neither, so their results do not
-// matter: the pad runs once the LED packet completes, or at once if it could not be queued.
+// XInput pads. PCs read a device's string descriptors before they configure it, and the 8BitDo Ultimate C
+// 2.4G receiver (2dc8:3106) relies on that: on the PS2 it never answers a SET_CONFIGURATION sent without
+// them, and USBD has no timeout for it. One request at a time; one that is refused or fails is skipped.
+static const u16 xinput_str_req[] = {0x0300, 0x0302, 0x0301, 0x0303}; // languages, product, manufacturer, serial
+
+static void xinput_str_cb(int resultCode, int bytes, void *arg)
+{
+    int pad = gip_callback_pad(arg);
+    (void)resultCode;
+    (void)bytes;
+
+    if (pad < 0) // disconnected meanwhile
+        return;
+    xinput_str_step[pad]++;
+    if (!xinput_configure(pad))
+        usb_release(pad);
+}
+
+// Queues the next string descriptor, or SET_CONFIGURATION after the last one. 0 if nothing could be queued.
+static int xinput_configure(int pad)
+{
+    void *arg = gip_callback_arg(pad);
+
+    while (xinput_str_step[pad] < sizeof(xinput_str_req) / sizeof(xinput_str_req[0])) {
+        const int step = xinput_str_step[pad];
+        if (UsbControlTransfer(ds34pad[pad].controlEndp, USB_DIR_IN, USB_REQ_GET_DESCRIPTOR, xinput_str_req[step],
+                               step ? 0x0409 : 0, sizeof(xinput_str_buf[pad]), xinput_str_buf[pad], xinput_str_cb, arg) == USB_RC_OK)
+            return 1;
+        xinput_str_step[pad]++;
+    }
+    return UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, xinput_cfg_value[pad], gip_config_set, arg) == USB_RC_OK;
+}
+
+// Once configured: the LED packet lights the player number, and the vendor control read (xpad.c's "magic
+// message") makes XInput clones start reporting. A Microsoft pad needs neither, so their results do not
+// matter: the pad runs once the LED packet completes, or at once if it could not be queued. Nothing waits
+// for the vendor read. This is the order proven on a console with the 8BitDo receiver.
 static u8 xinput_magic_buf[MAX_PADS][20] __attribute__((aligned(64)));
 
 static void xinput_led_cb(int resultCode, int bytes, void *arg)
@@ -568,35 +615,18 @@ static void xinput_led_cb(int resultCode, int bytes, void *arg)
     CpuResumeIntr(state);
 }
 
-// Control and interrupt endpoints complete independently. Start the LED
-// only after the optional vendor read finishes, even if the pad stalled it.
-static void xinput_magic_cb(int resultCode, int bytes, void *arg)
-{
-    int state;
-    (void)resultCode;
-    (void)bytes;
-    CpuSuspendIntr(&state);
-    int pad = gip_callback_pad(arg);
-    if (pad < 0) {
-        CpuResumeIntr(state);
-        return;
-    }
-    int endpoint = ds34pad[pad].outEndp;
-    u8 *out = gip_rumble_buf[pad]; // the rumble path is disabled until RUNNING
-    out[0] = 0x01;                 // LED command
-    out[1] = XINPUT_LED_LEN;
-    out[2] = 0x06 + pad; // 6..9: player 1..4 lit
-    CpuResumeIntr(state);
-    if (UsbInterruptTransfer(endpoint, out, XINPUT_LED_LEN, xinput_led_cb, arg) != USB_RC_OK)
-        xinput_led_cb(USB_RC_OK, 0, arg);
-}
-
 static void xinput_start(int pad)
 {
     void *arg = gip_callback_arg(pad);
-    if (UsbControlTransfer(ds34pad[pad].controlEndp, USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_INTERFACE, 0x01, 0x0100, 0,
-                           sizeof(xinput_magic_buf[pad]), xinput_magic_buf[pad], xinput_magic_cb, arg) != USB_RC_OK)
-        xinput_magic_cb(USB_RC_OK, 0, arg);
+    u8 *out = gip_rumble_buf[pad]; // the rumble path is disabled until RUNNING
+
+    out[0] = 0x01; // LED command
+    out[1] = XINPUT_LED_LEN;
+    out[2] = 0x02 + pad; // 2..5: player 1..4 flashes, then stays lit (as xpad.c)
+    if (UsbInterruptTransfer(ds34pad[pad].outEndp, out, XINPUT_LED_LEN, xinput_led_cb, arg) != USB_RC_OK)
+        xinput_led_cb(USB_RC_OK, 0, arg);
+    UsbControlTransfer(ds34pad[pad].controlEndp, USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_INTERFACE, 0x01, 0x0100, 0,
+                       sizeof(xinput_magic_buf[pad]), xinput_magic_buf[pad], NULL, NULL);
 }
 
 static void usb_config_set(int result, int count, void *arg)
