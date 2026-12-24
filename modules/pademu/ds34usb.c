@@ -599,7 +599,9 @@ int ds34usb_get_data(u8 *dst, int size, int port)
         }
     }
 
-    if (ds34pad[port].data_pending) {
+    // An XInput pad reports only when something changes: waiting would hold every poll of a still pad for 200 ms.
+    // Its report is read by the next poll, above.
+    if (ds34pad[port].data_pending && ds34pad[port].type != XINPUT) {
         TransferWait(ds34pad[port].data_sema);
         if (!ds34pad[port].data_pending) {
             // Completed just after the timeout woke the wait: drop its signal, or the next call reads this report again.

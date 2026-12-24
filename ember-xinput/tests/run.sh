@@ -15,7 +15,10 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int16_t 
 #define MODULE_RESIDENT_END 0
 #define MODULE_NO_RESIDENT_END 1
 struct irx_export_table { int x; };
-typedef struct { void *n; u32 m; unsigned short version, flags; char name[8]; } __attribute__((aligned(16))) iop_library_t;
+typedef uintptr_t uiptr;
+struct irx_import_table { u32 magic; struct irx_import_table *next; u16 version, mode; char name[8]; void *stubs[0]; };
+typedef struct { void *prev, *caller; unsigned short version, flags; char name[8]; } __attribute__((aligned(16))) iop_library_t;
+void FlushIcache(void);
 int RegisterLibraryEntries(struct irx_export_table *);
 int ReleaseLibraryEntries(struct irx_export_table *);
 int SetRebootTimeLibraryHandlingMode(struct irx_export_table *, int);

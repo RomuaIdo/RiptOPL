@@ -1,4 +1,5 @@
 loadcore_IMPORTS_start
+I_FlushIcache
 I_RegisterLibraryEntries
 I_ReleaseLibraryEntries
 I_QueryLibraryEntryTable

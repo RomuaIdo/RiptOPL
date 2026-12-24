@@ -9,7 +9,7 @@ Put `ember-xinput.elf` beside `ember.elf` and start it instead, with the same ar
     ata:/Ember/ember-xinput.elf "Crash Bandicoot (USA)"
 
 It loads a USB host driver and `emberpad.irx`, then runs `ember.elf`. Ember keeps its launcher's IOP modules and reads
-its pads with the console's own PADMAN, so `emberpad` answers PADMAN's polls the way PADEMU does in OPL's games.
+its pads with the console's own PADMAN (often one the launcher before had already loaded, as OSDMenu's MBR does), so `emberpad` answers PADMAN's polls the way PADEMU does in OPL's games.
 
 - First USB pad: port 1. Second: port 2. A port without a USB pad reads its wired pad as usual.
 - The guide (home) button is ANALOG.

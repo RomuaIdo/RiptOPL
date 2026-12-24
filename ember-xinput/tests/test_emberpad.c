@@ -21,12 +21,17 @@ int ReleaseLibraryEntries(struct irx_export_table *e) { return 0; }
 int SetRebootTimeLibraryHandlingMode(struct irx_export_table *e, int m) { reboot_mode = m; return 0; }
 int CpuSuspendIntr(int *s) { return 0; }
 int CpuResumeIntr(int s) { return 0; }
+static int flushed;
+void FlushIcache(void) { flushed++; }
+
+static int lock = 1;
 
 // The real bus: a wired pad answers with its own mark (0x99) in the first data byte; armed commands only.
 static void real_transfer(sio2_transfer_data_t *td)
 {
     int both = (td->regdata[1] & 3) == 1, port = td->regdata[0] & 3;
     sio2_calls++;
+    lock = 1; // the transfer gives back the lock that PADMAN took
     last_in0 = td->in[0];
     memset(td->out, 0, td->in_size);
     td->stat6c = 0x1D100;
@@ -84,7 +89,7 @@ int DelayThread(int us)
 // ---- PADMAN ----
 static u8 in[64], out[64];
 static sio2_transfer_data_t td;
-static void call(void **exp, int n) { ((Sio2McProc)exp[n])(&td); }
+static void call(void **exp, int n) { CHECK(lock == 1); lock = 0; ((Sio2McProc)exp[n])(&td); }
 static void one(void **exp, int port, int cmd, int a, int b)
 {
     memset(&td, 0, sizeof td); memset(in, 0, sizeof in); memset(out, 0xEE, sizeof out);
@@ -99,6 +104,7 @@ static void two(void **exp)
     in[0] = 1; in[1] = 0x42; in[9] = 1; in[10] = 0x42;
     call(exp, 25);
 }
+static void settle(void **exp) { for (int i = 0; i < EMBERPAD_BLANK_POLLS; i++) { one(exp, 0, 0x42, 0, 0); CHECK(out[1] == 0); } sio2_calls = 0; }
 static void rest(int p) { static const u8 r[20] = {0, 0x14}; memcpy(report[p], r, 20); }
 
 static void boot(int v1, int v2)
@@ -108,6 +114,7 @@ static void boot(int v1, int v2)
     memset(pSio2man25, 0, sizeof pSio2man25); memset(pSio2man51, 0, sizeof pSio2man51);
     registered = delay_ms = sio2_calls = 0; seen_idle = 0; have_v1 = v1; have_v2 = v2;
     fill(sio2v1.exp, 58, (void *)real_transfer); fill(sio2v2.exp, 65, (void *)real_transfer);
+    sio2v1.lib.caller = sio2v2.lib.caller = NULL; lock = 1;
     fill(loadcore_t.exp, 20, NULL); loadcore_t.exp[6] = (void *)real_register;
     rest(0); rest(1); wired[0] = wired[1] = 0;
 }
@@ -127,17 +134,18 @@ int main(void)
     // The USB pad plays on port 1, on either generation of SIO2MAN and every entry PADMAN uses.
     for (i = 0; i < 2; i++) {
         boot(i == 0, i == 1); usb_at_ms = 50; _start(0, NULL); e = i ? sio2v2.exp : sio2v1.exp;
+        settle(e);
         report[0][3] = 0x10; // A
         one(e, 0, 0x42, 0, 0);
-        CHECK(sio2_calls == 0 && td.stat6c == 0x1100);
+        CHECK(sio2_calls == 1 && last_in0 == 0 && in[0] == 1 && td.stat6c == 0x1100);
         CHECK(out[0] == 0xFF && out[1] == 0x41 && out[2] == 0x5A && out[3] == 0xFF && out[4] == (u8)~0x40);
-        in[0] = 1; call(e, i ? 51 : 49); CHECK(sio2_calls == 0);
-        wired[1] = 1; one(e, 1, 0x42, 0, 0); CHECK(sio2_calls == 1 && out[3] == 0x99); // port 2 stays wired
-        td.regdata[0] = 0x80; in[0] = 0x81; call(e, 25); CHECK(sio2_calls == 2);        // a memory card
+        in[0] = 1; call(e, i ? 51 : 49); CHECK(sio2_calls == 2 && out[1] == 0x41);
+        wired[1] = 1; one(e, 1, 0x42, 0, 0); CHECK(sio2_calls == 3 && last_in0 == 1 && out[3] == 0x99); // port 2 stays wired
+        td.regdata[0] = 0x80; in[0] = 0x81; call(e, 25); CHECK(sio2_calls == 4 && last_in0 == 0x81);        // a memory card
     }
 
     // The guide button is ANALOG: one press, one change; none when the program locked the mode.
-    boot(1, 0); usb_at_ms = 50; _start(0, NULL); e = sio2v1.exp;
+    boot(1, 0); usb_at_ms = 50; _start(0, NULL); e = sio2v1.exp; settle(e);
     one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0x41);
     report[0][3] = 0x04; for (i = 0; i < 5; i++) one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0x73);
     rest(0); one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0x73);
@@ -154,17 +162,17 @@ int main(void)
 
     // Unplugged: empty for a moment, then the wired pad; plugged again: empty, then the USB pad, set up afresh.
     wired[0] = 1; status_[0] = 0; sio2_calls = 0;
-    for (i = 0; i < EMBERPAD_BLANK_POLLS; i++) { one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0 && td.stat6c == 0x1D100 && sio2_calls == 0); }
-    one(e, 0, 0x42, 0, 0); CHECK(sio2_calls == 1 && out[3] == 0x99);
+    for (i = 0; i < EMBERPAD_BLANK_POLLS; i++) { one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0 && td.stat6c == 0x1D100 && last_in0 == 0); }
+    one(e, 0, 0x42, 0, 0); CHECK(last_in0 == 1 && out[3] == 0x99);
     status_[0] = DS34USB_STATE_RUNNING;
     for (i = 0; i < EMBERPAD_BLANK_POLLS; i++) { one(e, 0, 0x42, 0, 0); CHECK(out[1] == 0); }
-    one(e, 0, 0x42, 0, 0); CHECK(sio2_calls == 1 && out[1] == 0x41 && out[3] == 0xFF);
+    one(e, 0, 0x42, 0, 0); CHECK(last_in0 == 0 && out[1] == 0x41 && out[3] == 0xFF);
 
     // Both ports in one transfer: USB + wired, wired + USB, USB + USB, wired + wired.
-    boot(1, 0); usb_at_ms = 50; _start(0, NULL); e = sio2v1.exp; wired[1] = 1;
+    boot(1, 0); usb_at_ms = 50; _start(0, NULL); e = sio2v1.exp; wired[1] = 1; settle(e);
     two(e); CHECK(last_in0 == 0 && in[0] == 1 && out[1] == 0x41 && out[3] == 0xFF && out[12] == 0x99 && td.stat6c == 0x1100);
     status_[1] = DS34USB_STATE_RUNNING; for (i = 0; i <= EMBERPAD_BLANK_POLLS; i++) two(e);
-    sio2_calls = 0; two(e); CHECK(sio2_calls == 0 && out[1] == 0x41 && out[10] == 0x41 && out[12] == 0xFF);
+    wired[0] = 1; sio2_calls = 0; two(e); wired[0] = 0; CHECK(sio2_calls == 1 && last_in0 == 0 && in[0] == 1 && in[9] == 1 && out[1] == 0x41 && out[10] == 0x41 && out[12] == 0xFF);
     status_[0] = 0; wired[0] = 1; for (i = 0; i <= EMBERPAD_BLANK_POLLS; i++) two(e);
     two(e); CHECK(in[9] == 1 && out[3] == 0x99 && out[10] == 0x41 && out[12] == 0xFF);
     status_[1] = 0; for (i = 0; i <= EMBERPAD_BLANK_POLLS; i++) two(e);
@@ -175,8 +183,25 @@ int main(void)
     memcpy(sio2v1.lib.name, "sio2man", 8); fill(sio2v1.exp, 58, (void *)other_transfer);
     later_refused = 1; ((int (*)(iop_library_t *))loadcore_t.exp[6])(&sio2v1.lib); CHECK(sio2v1.exp[25] == (void *)other_transfer);
     later_refused = 0; later_registered = 0; CHECK(((int (*)(iop_library_t *))loadcore_t.exp[6])(&sio2v1.lib) == 0 && later_registered == 2);
-    one(sio2v1.exp, 0, 0x42, 0, 0); CHECK(sio2_calls == 0 && out[1] == 0x41);
-    one(sio2v1.exp, 1, 0x42, 0, 0); CHECK(sio2_calls == 1);
+    settle(sio2v1.exp); one(sio2v1.exp, 0, 0x42, 0, 0); CHECK(out[1] == 0x41);
+    one(sio2v1.exp, 1, 0x42, 0, 0); CHECK(last_in0 == 1);
+
+    // PADMAN linked before us (OSDMenu's MBR): its import stubs are sent to the hook; other imports, and other
+    // libraries' clients, stay. A client with other stubs around, two clients, and a wired pad that was set up.
+    {
+        static struct { struct irx_import_table t; u32 s[10]; } a, b;
+        u32 li = 0x24000000, other = JUMP(dummy), real = JUMP(real_transfer);
+        boot(1, 0); usb_at_ms = 50; wired[0] = 1; flushed = 0;
+        a.t.magic = b.t.magic = 0x41E00000; a.t.next = &b.t; b.t.next = NULL;
+        u32 *sa = (u32 *)a.t.stubs, *sb = (u32 *)b.t.stubs;
+        sa[0] = other; sa[1] = li | 23; sa[2] = real; sa[3] = li | 25; sa[4] = other; sa[5] = li | 26; sa[6] = sa[7] = 0;
+        sb[0] = real; sb[1] = li | 49; sb[2] = sb[3] = 0;
+        sio2v1.lib.caller = &a;
+        _start(0, NULL);
+        CHECK(sa[0] == other && sa[4] == other && sa[6] == 0 && sa[3] == (li | 25));
+        CHECK(sa[2] == JUMP(hookSio2man25_1) && sb[0] == JUMP(hookSio2man25_1) && sb[2] == 0 && flushed);
+        one(sio2v1.exp, 0, 0x42, 0, 0); CHECK(out[1] == 0 && td.stat6c == 0x1D100); // the wired pad goes away first
+    }
 
     printf("%d checks, %d failed\n", checks, failed);
     return failed != 0;

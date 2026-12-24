@@ -41,6 +41,21 @@ static int find_ember(const char *self)
     return strcasecmp(self, ember_path) != 0; // never start ourselves
 }
 
+// Ember goes on with the wired pads, but say why the USB ones will not work. About 5 s.
+static void warn(int usbd, int usbd_res, int pad, int pad_res)
+{
+    volatile u64 *csr = (volatile u64 *)0x12001000;
+    int i;
+
+    init_scr();
+    scr_printf("\n\n  ember-xinput: the USB pad driver did not start (usbd %d/%d, emberpad %d/%d)\n", usbd, usbd_res, pad, pad_res);
+    for (i = 0; i < 300; i++) {
+        *csr = 8; // VSINT
+        while (!(*csr & 8))
+            ;
+    }
+}
+
 static void fail(const char *why, int code)
 {
     init_scr();
@@ -52,7 +67,7 @@ int main(int argc, char *argv[])
 {
     static t_ExecData ember;
     char *args[MAX_ARGS + 1];
-    int i, res, ret;
+    int i, res, ret, usbd, usbd_res = 0;
 
     if (argc < 1 || argv[0] == NULL || !find_ember(argv[0]))
         fail("started without its full path", argc);
@@ -62,9 +77,12 @@ int main(int argc, char *argv[])
     sbv_patch_enable_lmb(); // does nothing when the launcher before us has done it
 
     // Both refuse to load twice, so a USB driver that is already there (games on USB) is used instead.
-    ret = SifExecModuleBuffer(usbd_irx, usbd_irx_end - usbd_irx, 0, NULL, &res);
-    if (ret >= 0)
-        SifExecModuleBuffer(emberpad_irx, emberpad_irx_end - emberpad_irx, 0, NULL, &res);
+    usbd = SifExecModuleBuffer(usbd_irx, usbd_irx_end - usbd_irx, 0, NULL, &usbd_res);
+    ret = res = -1;
+    if (usbd >= 0)
+        ret = SifExecModuleBuffer(emberpad_irx, emberpad_irx_end - emberpad_irx, 0, NULL, &res);
+    if (ret < 0 || (res & 3) == 1) // not loaded, or it did not stay
+        warn(usbd, usbd_res, ret, res);
 
     ret = SifLoadElf(ember_path, &ember);
     if (ret < 0 || ember.epc == 0)

@@ -11,6 +11,7 @@
   - No multitap, macros or VMC, and no smsutils (that library only exists inside OPL's in-game IOP).
   - A port is emulated only while a USB pad works on it. Otherwise the wired pad of that port is read as usual.
     When a port changes hands it reads as empty for a moment, so PADMAN sets the new pad up from the start.
+  - A PADMAN that was loaded before is hooked too, and the real transfer always runs (see below).
   - The USB pads start with the module, not at the first poll, and the start waits a little for them.
   - The pad's guide (home) button is the DualShock's ANALOG button.
   - The USB host controller is stopped when the IOP reboots: a reboot does not stop it by itself, and it would go on
@@ -27,6 +28,10 @@
 IRX_ID("emberpad", 1, 1);
 
 #define PORTS 2
+
+#ifndef IMPORT_MAGIC
+#define IMPORT_MAGIC 0x41E00000
+#endif
 
 #define DIGITAL_MODE 0x41
 #define ANALOG_MODE  0x73
@@ -258,6 +263,8 @@ static int second_cmd(const sio2_transfer_data_t *td)
     return 0;
 }
 
+/* The real transfer always runs, with our commands disarmed: the console's PADMAN takes SIO2MAN's lock before a
+   transfer and leaves it to the transfer to give it back, so one that never ran would stop PADMAN for good. */
 static void hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
 {
     int port = td->regdata[0] & 0x03, both = (td->regdata[1] & 0x03) == 1;
@@ -275,6 +282,9 @@ static void hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
             sio2proc(td);
             return;
         }
+        td->in[0] = 0x00;
+        sio2proc(td);
+        td->in[0] = 0x01;
         td->stat70 = 0x0F;
         td->stat6c = pademu_cmd(port, td->in, td->out, td->in_size) ? 0x1100 : 0x1D100;
         return;
@@ -288,18 +298,21 @@ static void hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
         sio2proc(td);
         return;
     }
-    if (!pad[0].enabled || !pad[1].enabled) {
-        // One is wired: do the real transfer with the other's command disarmed, then put that one's answer in.
-        int mine = pad[0].enabled ? 0 : second;
-        td->in[mine] = 0x00;
-        sio2proc(td);
-        td->in[mine] = 0x01;
-        there = 1;
-    }
+    if (pad[0].enabled)
+        td->in[0] = 0x00;
+    if (pad[1].enabled)
+        td->in[second] = 0x00;
+    sio2proc(td);
+    td->in[0] = 0x01;
+    td->in[second] = 0x01;
     if (pad[0].enabled)
         there |= pademu_cmd(0, td->in, td->out, second);
+    else
+        there = 1; // wired: the answer is in place
     if (pad[1].enabled)
         there |= pademu_cmd(1, &td->in[second], &td->out[second], td->in_size - second);
+    else
+        there = 1;
     td->stat70 = 0x0F;
     td->stat6c = there ? 0x1100 : 0x1D100;
 }
@@ -324,6 +337,28 @@ static void hookSio2man51_2(sio2_transfer_data_t *sd)
     hookSio2man(sd, pSio2man51[1]);
 }
 
+#define JUMP(f) (0x08000000 | (((uiptr)(f) >> 2) & 0x03FFFFFF))
+
+/* A module linked before the hook jumps straight to the old function: LOADCORE wrote the address into its import
+   stubs. OSDMenu's MBR, which starts PSBBN's games, has rom0:PADMAN running before us and does not reboot the IOP. */
+static void relink_clients(void *exp, void *from, void *to)
+{
+    struct irx_import_table *client = (struct irx_import_table *)((iop_library_t *)exp - 1)->caller;
+    int state;
+
+    if (from == NULL || from == to)
+        return;
+    CpuSuspendIntr(&state);
+    for (; client != NULL && client->magic == IMPORT_MAGIC; client = client->next) {
+        u32 *stub;
+        for (stub = (u32 *)client->stubs; stub[0] != 0 && stub[1] >> 26 == 9; stub += 2) // j <function>; li $0, <entry>
+            if (stub[0] == JUMP(from))
+                stub[0] = JUMP(to);
+    }
+    CpuResumeIntr(state);
+    FlushIcache();
+}
+
 static void InstallSio2manHook(void *exp, int ver)
 {
     Sio2McProc hook25 = ver ? hookSio2man25_2 : hookSio2man25_1;
@@ -332,10 +367,13 @@ static void InstallSio2manHook(void *exp, int ver)
 
     /* entry #25 (used by MCMAN and old PADMAN) */
     old = HookExportEntry(exp, 25, hook25);
+    relink_clients(exp, old, hook25);
     if (old != hook25 && old != hook51)
         pSio2man25[ver] = old;
     /* entry #49/#51 (used by MC2_* modules and PADMAN) */
     old = HookExportEntry(exp, 49 + (ver * 2), hook51);
+    if (old != hook25)
+        relink_clients(exp, old, hook51);
     if (old != hook25 && old != hook51)
         pSio2man51[ver] = old;
     else if (old == hook25)
@@ -398,6 +436,8 @@ int _start(int argc, char *argv[])
     for (port = 0; port < PORTS; port++) {
         port_reset(port);
         pad[port].live = usb_live(port);
+        // PADMAN may be running already, with the wired pad set up.
+        pad[port].blank = pad[port].live ? EMBERPAD_BLANK_POLLS : 0;
     }
 
     // Last: from here on the ports are ours whenever a USB pad works. Once hooked, the module must stay.
